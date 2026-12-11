@@ -481,9 +481,8 @@ class Live:
         return {"log": v, "logErr": err}
 
 
-class Metar(Atis):
-    """the real METAR only (no FAA D-ATIS: the ATIS shown is Infinite Flight's)"""
-    DATIS = False
+class RealWx(Atis):
+    """the real METAR, and the real FAA D-ATIS (shown only when Infinite Flight has no ATIS open there)"""
     UA = {"User-Agent": "infinitescope/1 (infinitescope.kyleboas.com)"}
 
 
@@ -506,12 +505,16 @@ class World:
 
 class IFAtis:
     def __init__(self, live):
-        self.live, self.metar = live, Metar()
+        self.live, self.real = live, RealWx()
 
     def get(self, ident, server=""):
-        d = self.metar.get(ident)
+        """Infinite Flight's ATIS; with none open, the real airport's D-ATIS (type real-arr, real-dep, real-combined),
+        so the card still picks the runways in use and their procedures, as livescope does"""
+        d = self.real.get(ident)
         txt = self.live.airport_atis(server, ident.upper())
-        return {**d, "atis": [{"type": "if", "code": "", "text": txt, "time": ""}] if txt else []}
+        if txt:
+            return {**d, "atis": [{"type": "if", "code": "", "text": txt, "time": ""}]}
+        return {**d, "atis": [{**x, "type": "real-" + (x["type"] or "combined")} for x in d["atis"]]}
 
 
 def endpoints(live):

@@ -20,6 +20,7 @@ no aircraft details, ACARS, boats, timelapses or flight history (Infinite Flight
 - **All flights:** each server's whole flight list comes in one request, so the globe shows every
   flight, refreshed every 15 s.
 - **ATC on duty:** the airport card lists the controllers, any Center within 400 nm, the in-game ATIS and the real METAR.
+  With no ATIS open in game, the real airport's FAA D-ATIS (US airports) picks the runways in use and their procedures.
 - **Flight plans:** each aircraft's origin and destination come from its filed plan, so ARR / DEP use
   that first. Selecting an aircraft shows its pilot, livery and full plan (dashed). On Expert and
   Training it also shows the route it has flown (blue), from Infinite Flight.
