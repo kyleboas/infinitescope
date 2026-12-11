@@ -306,7 +306,8 @@ class Live:
                 if n[-1] in known and len(n) > 1:
                     dest[fid] = n[-1]
             return {"orig": orig, "dest": dest}
-        v, _, _ = self.allplans.get(s["id"], f"/sessions/{s['id']}/flightplans", conv)
+        v, t, err = self.allplans.get(s["id"], f"/sessions/{s['id']}/flightplans", conv)
+        self.plans_info = {"t": t, "err": err, "dest": len(v["dest"]) if v else None}
         return v
 
     def flight_list(self, key):
@@ -382,7 +383,8 @@ class Live:
             return [{"icao": x.get("airportName") or "", "type": FREQ.get(x.get("type"), "ATC"), "user": x.get("username") or "",
                      "lat": x.get("latitude"), "lon": x.get("longitude"), "since": parse_t(x.get("startTime"))} for x in r or []]
         v, t, err = self.atc.get(s["id"], f"/sessions/{s['id']}/atc", conv)
-        return {"ok": v is not None, "err": err, "t": t, "atc": v or [], "airports": self.atc_airports(s, v or [])}
+        ap = self.atc_airports(s, v or [])
+        return {"ok": v is not None, "err": err, "t": t, "atc": v or [], "airports": ap, "plans": getattr(self, "plans_info", None)}
 
     def atc_airports(self, s, atc):
         """the airports with ATC open, each with its inbound flights (by filed flight plan), nearest first"""
