@@ -21,7 +21,6 @@ SITE = {
     "report_jitter": True, "smooth_trails": True,
     # a pilot whose reports stop coasts on 90 s past stale_s, drawn as a guess (hollow, CST), unless low near an airport
     "coast_s": 90,
-    "start": None,                          # no airport in the URL: open on the whole globe
     "metar_label": "REAL-WORLD METAR",
 }
 
