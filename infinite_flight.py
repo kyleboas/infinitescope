@@ -11,7 +11,7 @@ Infinite Flight's API usage rules (https://infiniteflight.com/guide/developer-re
 are built in here:
   - one in-memory cache per request, replaced on refresh, never written to disk or logged, and dropped
     50 minutes after it was fetched (the rule is 1 hour);
-  - minimum intervals: sessions 10 min, flights 15 s, ATC, world status and all flights' plans 60 s, a flight's plan or route
+  - minimum intervals: sessions 10 min, flights 15 s, ATC, world status and (v3 only) all flights' plans 60 s, a flight's plan or route
     60 s and only when someone selects it, its logbook entry (user data) 5 min and only on selection,
     ATIS 60 s and only for the airport someone opens, reference data (aircraft and liveries) 60 min;
   - nothing is fetched unless a page asks for it, and the page stops asking after 15 minutes without
@@ -221,7 +221,9 @@ class Live:
         self.world = Cached(self.c, 60)
         self.atc = Cached(self.c, 60)
         self.plans = Cached(self.c, 60)
-        self.allplans = Cached(self.c, 60)                    # every flight's plan, for origins and destinations
+        self.allplans = Cached(self.c, 60)                    # every flight's plan, for origins and destinations (v3 only)
+        self.allplans_off = 0.0                               # when that last failed: not asked again for 10 min
+        self.plan_ends_seen = {}                              # flight -> (when, origin, destination) from a selected flight's plan
         self.routes = Cached(self.c, 60)
         self.atis = Cached(self.c, 60)
         self.logs = Cached(self.c, 300)                       # a flight's logbook entry: user data, 5 min minimum
@@ -236,6 +238,8 @@ class Live:
             for c in (self.sessions, self.flights, self.world, self.atc, self.plans, self.allplans, self.routes, self.atis, self.logs):
                 c.expire(LIVE_MAX_AGE)
             self.liveries.expire(2 * 3600)
+            for k in [k for k, v in self.plan_ends_seen.items() if time.time() - v[0] > LIVE_MAX_AGE]:
+                self.plan_ends_seen.pop(k, None)
             for k in [k for k in self.conv if time.time() - k[1] > LIVE_MAX_AGE]:
                 self.conv.pop(k, None)
 
@@ -273,15 +277,29 @@ class Live:
             return {"orig": orig, "dest": dest}
         v, _, _ = self.world.get(s["id"], f"/sessions/{s['id']}/world", conv)
         v = v or {"orig": {}, "dest": {}}
-        p = self.plan_ends(s)
-        if not p:
-            return v
-        # a filed plan's first and last airports win: the world status leaves out some flights whose plan ends at the airport
-        return {"orig": {**v["orig"], **p["orig"]}, "dest": {**v["dest"], **p["dest"]}}
+        # a filed plan's first and last airports win: the world status leaves out some flights whose plan ends at the
+        # airport (with AP+ on, for one); every flight's plan on v3, else the plans of flights someone has selected
+        p = self.plan_ends(s) or {"orig": {}, "dest": {}}
+        orig, dest = {**v["orig"], **p["orig"]}, {**v["dest"], **p["dest"]}
+        for fid, (_, o, d) in list(self.plan_ends_seen.items()):
+            if o:
+                orig[fid] = o
+            if d:
+                dest[fid] = d
+        return {"orig": orig, "dest": dest}
+
+    def ends_of(self, names):
+        """(origin, destination): a plan's first and final fixes, each when it's an airport"""
+        known = self.airports.by_id if self.airports else {}
+        n = [x.strip().upper() for x in names if x and x.strip()]
+        if len(n) < 2:
+            return None, None
+        return (n[0] if n[0] in known else None), (n[-1] if n[-1] in known else None)
 
     def plan_ends(self, s):
-        """per-flight origin and destination from every flight's filed plan: its first and final fixes, when they're airports"""
-        known = self.airports.by_id if self.airports else {}
+        """per-flight origin and destination from every flight's filed plan (GET /sessions/{id}/flightplans: v3 only, v2 says 404)"""
+        if not self.c.base.endswith("/v3") or time.time() < self.allplans_off:
+            return None
 
         def names(fp):
             out = []
@@ -293,21 +311,21 @@ class Live:
                     else:
                         out.append(it.get("identifier") or it.get("name") or "")
             walk(fp.get("flightPlanItems"))
-            return [n.strip().upper() for n in (out or fp.get("waypoints") or []) if n and n.strip()]
+            return out or fp.get("waypoints") or []
 
         def conv(r):
             orig, dest = {}, {}
             for fp in r or []:
-                fid, n = fp.get("flightId"), names(fp)
-                if not fid or not n:
-                    continue
-                if n[0] in known:
-                    orig[fid] = n[0]
-                if n[-1] in known and len(n) > 1:
-                    dest[fid] = n[-1]
+                fid = fp.get("flightId")
+                o, d = self.ends_of(names(fp))
+                if fid and o:
+                    orig[fid] = o
+                if fid and d:
+                    dest[fid] = d
             return {"orig": orig, "dest": dest}
-        v, t, err = self.allplans.get(s["id"], f"/sessions/{s['id']}/flightplans", conv)
-        self.plans_info = {"t": t, "err": err, "dest": len(v["dest"]) if v else None}
+        v, _, err = self.allplans.get(s["id"], f"/sessions/{s['id']}/flightplans", conv)
+        if v is None and err.startswith("HTTP"):
+            self.allplans_off = time.time() + 600
         return v
 
     def flight_list(self, key):
@@ -383,8 +401,7 @@ class Live:
             return [{"icao": x.get("airportName") or "", "type": FREQ.get(x.get("type"), "ATC"), "user": x.get("username") or "",
                      "lat": x.get("latitude"), "lon": x.get("longitude"), "since": parse_t(x.get("startTime"))} for x in r or []]
         v, t, err = self.atc.get(s["id"], f"/sessions/{s['id']}/atc", conv)
-        ap = self.atc_airports(s, v or [])
-        return {"ok": v is not None, "err": err, "t": t, "atc": v or [], "airports": ap, "plans": getattr(self, "plans_info", None)}
+        return {"ok": v is not None, "err": err, "t": t, "atc": v or [], "airports": self.atc_airports(s, v or [])}
 
     def atc_airports(self, s, atc):
         """the airports with ATC open, each with its inbound flights (by filed flight plan), nearest first"""
@@ -444,6 +461,12 @@ class Live:
             return {"ifr": (r or {}).get("flightPlanType") == 1, "pts": pts, "procs": procs,
                     "cruise": max(alts) if alts else None, "updated": parse_t((r or {}).get("lastUpdate"))}
         p, _, perr = self.plans.get((s["id"], fid), f"/sessions/{s['id']}/flights/{fid}/flightplan", plan)
+        if p and p["pts"]:
+            o, d = self.ends_of([x[0] for x in p["pts"]])
+            if o or d:
+                if len(self.plan_ends_seen) > 5000:
+                    self.plan_ends_seen.clear()
+                self.plan_ends_seen[fid] = (time.time(), o, d)
         out = {"ok": True, "plan": p, "planErr": perr, **self.logbook(key, fid)}
         if s["key"] in ("expert", "training"):      # IF keeps flown routes only on these two
             r, _, rerr = self.routes.get((s["id"], fid), f"/sessions/{s['id']}/flights/{fid}/route",
