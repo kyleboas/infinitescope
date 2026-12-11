@@ -11,7 +11,7 @@ Infinite Flight's API usage rules (https://infiniteflight.com/guide/developer-re
 are built in here:
   - one in-memory cache per request, replaced on refresh, never written to disk or logged, and dropped
     50 minutes after it was fetched (the rule is 1 hour);
-  - minimum intervals: sessions 10 min, flights 15 s, ATC and world status 60 s, a flight's plan or route
+  - minimum intervals: sessions 10 min, flights 15 s, ATC, world status and all flights' plans 60 s, a flight's plan or route
     60 s and only when someone selects it, its logbook entry (user data) 5 min and only on selection,
     ATIS 60 s and only for the airport someone opens, reference data (aircraft and liveries) 60 min;
   - nothing is fetched unless a page asks for it, and the page stops asking after 15 minutes without
@@ -221,6 +221,7 @@ class Live:
         self.world = Cached(self.c, 60)
         self.atc = Cached(self.c, 60)
         self.plans = Cached(self.c, 60)
+        self.allplans = Cached(self.c, 60)                    # every flight's plan, for origins and destinations
         self.routes = Cached(self.c, 60)
         self.atis = Cached(self.c, 60)
         self.photos = Photos()
@@ -233,7 +234,7 @@ class Live:
     def janitor(self):
         while True:
             time.sleep(60)
-            for c in (self.sessions, self.flights, self.world, self.atc, self.plans, self.routes, self.atis, self.logs):
+            for c in (self.sessions, self.flights, self.world, self.atc, self.plans, self.allplans, self.routes, self.atis, self.logs):
                 c.expire(LIVE_MAX_AGE)
             self.liveries.expire(2 * 3600)
             for k in [k for k in self.conv if time.time() - k[1] > LIVE_MAX_AGE]:
@@ -272,7 +273,42 @@ class Live:
                     dest[f] = ap["airportIcao"]
             return {"orig": orig, "dest": dest}
         v, _, _ = self.world.get(s["id"], f"/sessions/{s['id']}/world", conv)
-        return v or {"orig": {}, "dest": {}}
+        v = v or {"orig": {}, "dest": {}}
+        p = self.plan_ends(s)
+        if not p:
+            return v
+        # a filed plan's first and last airports win: the world status leaves out some flights whose plan ends at the airport
+        return {"orig": {**v["orig"], **p["orig"]}, "dest": {**v["dest"], **p["dest"]}}
+
+    def plan_ends(self, s):
+        """per-flight origin and destination from every flight's filed plan: its first and final fixes, when they're airports"""
+        known = self.airports.by_id if self.airports else {}
+
+        def names(fp):
+            out = []
+
+            def walk(items):
+                for it in items or []:
+                    if it.get("children"):
+                        walk(it["children"])
+                    else:
+                        out.append(it.get("identifier") or it.get("name") or "")
+            walk(fp.get("flightPlanItems"))
+            return [n.strip().upper() for n in (out or fp.get("waypoints") or []) if n and n.strip()]
+
+        def conv(r):
+            orig, dest = {}, {}
+            for fp in r or []:
+                fid, n = fp.get("flightId"), names(fp)
+                if not fid or not n:
+                    continue
+                if n[0] in known:
+                    orig[fid] = n[0]
+                if n[-1] in known and len(n) > 1:
+                    dest[fid] = n[-1]
+            return {"orig": orig, "dest": dest}
+        v, _, _ = self.allplans.get(s["id"], f"/sessions/{s['id']}/flightplans", conv)
+        return v
 
     def flight_list(self, key):
         """(server, converted list, fetch time, error)"""

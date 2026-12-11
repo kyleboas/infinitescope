@@ -36,7 +36,7 @@ no aircraft details, ACARS, boats, timelapses or flight history (Infinite Flight
 - **Infinite Flight's API rules** ([usage and data rules](https://infiniteflight.com/guide/developer-reference/api-rules/usage-and-data-rules))
   are built in (`infinite_flight.py`):
   - one shared in-memory cache, never written to disk or logged, and dropped after 50 minutes;
-  - minimum intervals: flights 15 s, ATC and world status 60 s, a flight's logbook entry 5 min,
+  - minimum intervals: flights 15 s, ATC, world status and all flights' plans 60 s, a flight's logbook entry 5 min,
     sessions 10 min, aircraft/liveries 60 min; a flight's plan, route or logbook only when someone selects it;
   - a 429 pauses all requests for its `Retry-After`;
   - history trails cover only the last 30 seconds and live only in the page's memory, never on the server;
