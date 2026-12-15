@@ -22,7 +22,8 @@ no aircraft details, ACARS, boats, timelapses or flight history (Infinite Flight
 - **ATC on duty:** the airport card lists the controllers, any Center within 400 nm, the in-game ATIS and the real METAR.
   With no ATIS open in game, the real airport's FAA D-ATIS (US airports) picks the runways in use and their procedures.
 - **Flight plans:** each aircraft's origin and destination come from its filed plan, so ARR / DEP use
-  that first. Selecting an aircraft shows its pilot, livery and full plan (dashed). On Expert and
+  that first (a plan ending on an approach's fixes, as Autopilot+ files it, goes to the airport whose runway its last
+  leg lines up with). Selecting an aircraft shows its pilot, livery and full plan (dashed). On Expert and
   Training it also shows the route it has flown (blue), from Infinite Flight.
 - **Aircraft and flight card:** selecting an aircraft (zoomed out, clicking a dot zooms in on it) shows its
   aircraft, livery, type and pilot; altitude, vertical speed, ground speed, track and heading; origin and destination,

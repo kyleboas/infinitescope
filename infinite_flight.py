@@ -20,6 +20,7 @@ are built in here:
 """
 import calendar
 import json
+import math
 import os
 import re
 import threading
@@ -28,7 +29,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
-from scope.core import gc_nm
+from scope.core import gc_brg, gc_nm
 from scope.weather import Atis
 
 API = os.environ.get("IF_API_BASE", "https://api.infiniteflight.com")   # override only for local tests
@@ -224,6 +225,7 @@ class Live:
         self.allplans = Cached(self.c, 60)                    # every flight's plan, for origins and destinations (v3 only)
         self.allplans_off = 0.0                               # when that last failed: not asked again for 10 min
         self.plan_ends_seen = {}                              # flight -> (when, origin, destination) from a selected flight's plan
+        self.rwy_grid = None                                  # (lat, lon) degree cell -> airports with runways, built on first use
         self.routes = Cached(self.c, 60)
         self.atis = Cached(self.c, 60)
         self.logs = Cached(self.c, 300)                       # a flight's logbook entry: user data, 5 min minimum
@@ -288,20 +290,63 @@ class Live:
                 dest[fid] = d
         return {"orig": orig, "dest": dest}
 
-    def ends_of(self, names):
-        """(origin, destination): a plan's first and final fixes, each when it's an airport"""
+    def ends_of(self, pts):
+        """(origin, destination) from a plan's fixes [name, lat, lon]: its first and final fixes, each when it's an airport.
+        A plan that ends on an approach's fixes instead (as Autopilot+ flies it, e.g. ... KKE02 IGG03 IGG01 for Gatwick 26L)
+        goes to the airport whose runway its last leg lines up with."""
         known = self.airports.by_id if self.airports else {}
-        n = [x.strip().upper() for x in names if x and x.strip()]
+        n = [((x[0] or "").strip().upper(), *x[1:3]) for x in pts if x and (x[0] or "").strip()]
         if len(n) < 2:
             return None, None
-        return (n[0] if n[0] in known else None), (n[-1] if n[-1] in known else None)
+        o = n[0][0] if n[0][0] in known else None
+        d = n[-1][0] if n[-1][0] in known else self.runway_ahead(n[-2][1:3], n[-1][1:3])
+        return o, d
+
+    def runway_ahead(self, a, b):
+        """the airport whose runway the leg a -> b ([lat, lon] each) is lined up to land on, within 15 nm of b; else one
+        within 3 nm of b"""
+        if not self.airports or None in a or None in b or (abs(b[0]) < 1e-6 and abs(b[1]) < 1e-6):
+            return None
+        if self.rwy_grid is None:
+            g = {}
+            for ap in self.airports.all:
+                if ap[9] and ap[8] in "LMS":
+                    g.setdefault((math.floor(ap[5]), math.floor(ap[6])), []).append(ap)
+            self.rwy_grid = g
+        trk = gc_brg(a[0], a[1], b[0], b[1]) if gc_nm(a[0], a[1], b[0], b[1]) > 0.2 else None
+        diff = lambda x, y: abs((x - y + 180) % 360 - 180)     # noqa: E731
+        cy, cx = math.floor(b[0]), math.floor(b[1])
+        kx = 1 if abs(b[0]) < 60 else 2
+        best, near = None, None
+        for y in (cy - 1, cy, cy + 1):
+            for x in range(cx - kx, cx + kx + 1):
+                for ap in self.rwy_grid.get((y, (x + 180) % 360 - 180), ()):
+                    dap = gc_nm(b[0], b[1], ap[5], ap[6])
+                    if dap > 25:
+                        continue
+                    if dap <= 3 and (near is None or dap < near[0]):
+                        near = (dap, ap[0])
+                    if trk is None:
+                        continue
+                    for r in ap[9]:
+                        for t, f in (((r[2], r[3]), (r[4], r[5])), ((r[4], r[5]), (r[2], r[3]))):   # land at t, rolling toward f
+                            if diff(gc_brg(t[0], t[1], f[0], f[1]), trk) > 30:
+                                continue
+                            dt = gc_nm(b[0], b[1], t[0], t[1])
+                            off = math.radians(gc_brg(b[0], b[1], t[0], t[1]) - trk) if dt > 0.05 else 0.0
+                            along, cross = dt * math.cos(off), abs(dt * math.sin(off))
+                            if -1 < along < 15 and cross < 1.5 + along * 0.1:
+                                score = along + 4 * cross
+                                if best is None or score < best[0]:
+                                    best = (score, ap[0])
+        return best[1] if best else near[1] if near else None
 
     def plan_ends(self, s):
         """per-flight origin and destination from every flight's filed plan (GET /sessions/{id}/flightplans: v3 only, v2 says 404)"""
         if not self.c.base.endswith("/v3") or time.time() < self.allplans_off:
             return None
 
-        def names(fp):
+        def fixes(fp):
             out = []
 
             def walk(items):
@@ -309,15 +354,16 @@ class Live:
                     if it.get("children"):
                         walk(it["children"])
                     else:
-                        out.append(it.get("identifier") or it.get("name") or "")
+                        loc = it.get("location") or {}
+                        out.append([it.get("identifier") or it.get("name") or "", loc.get("latitude"), loc.get("longitude")])
             walk(fp.get("flightPlanItems"))
-            return out or fp.get("waypoints") or []
+            return out or [[w, None, None] for w in fp.get("waypoints") or [] if isinstance(w, str)]
 
         def conv(r):
             orig, dest = {}, {}
             for fp in r or []:
                 fid = fp.get("flightId")
-                o, d = self.ends_of(names(fp))
+                o, d = self.ends_of(fixes(fp))
                 if fid and o:
                     orig[fid] = o
                 if fid and d:
@@ -462,7 +508,7 @@ class Live:
                     "cruise": max(alts) if alts else None, "updated": parse_t((r or {}).get("lastUpdate"))}
         p, _, perr = self.plans.get((s["id"], fid), f"/sessions/{s['id']}/flights/{fid}/flightplan", plan)
         if p and p["pts"]:
-            o, d = self.ends_of([x[0] for x in p["pts"]])
+            o, d = self.ends_of([x[:3] for x in p["pts"]])
             if o or d:
                 if len(self.plan_ends_seen) > 5000:
                     self.plan_ends_seen.clear()
