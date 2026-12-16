@@ -145,32 +145,63 @@ class Client:
 
 
 class Cached:
-    """one cached response per key, kept for `every` seconds; refreshed only when asked for after that"""
+    """one cached response per key, kept for `every` seconds; refreshed only when asked for after that.
+    With `stale`, a value up to that old is still answered at once while a fresh one is fetched in the background,
+    so the request that finds it due doesn't wait for Infinite Flight."""
 
-    def __init__(self, client, every, reserve=4):
-        self.c, self.every, self.reserve = client, every, reserve
+    def __init__(self, client, every, reserve=4, stale=0):
+        self.c, self.every, self.reserve, self.stale = client, every, reserve, stale
         self.data = {}             # key -> (time.time() fetched, value)
+        self.failed = {}           # key -> (time.time(), error) of the last failed fetch
         self.locks, self.lock = {}, threading.Lock()
+
+    def has(self, key):
+        return key in self.data
+
+    def due(self, key):
+        hit = self.data.get(key)
+        return not hit or time.time() - hit[0] >= self.every
 
     def get(self, key, path, convert=lambda x: x):
         with self.lock:
             lk = self.locks.setdefault(key, threading.Lock())
+        hit = self.data.get(key)
+        if hit and self.every <= time.time() - hit[0] < self.stale:
+            if lk.acquire(blocking=False):           # unless a fetch is already on its way
+                def run():
+                    try:
+                        self.fetch(key, path, convert)
+                    finally:
+                        lk.release()
+                threading.Thread(target=run, daemon=True).start()
+            return hit[1], hit[0], ""
         with lk:
-            hit = self.data.get(key)
-            if hit and time.time() - hit[0] < self.every:
-                return hit[1], hit[0], ""
-            try:
-                v = convert(self.c.get(path, self.reserve))
-            except ApiError as e:
-                return (hit[1], hit[0], str(e)) if hit else (None, 0, str(e))
-            self.data[key] = (time.time(), v)
-            return v, self.data[key][0], ""
+            return self.fetch(key, path, convert)
+
+    def fetch(self, key, path, convert):
+        """with the key's lock held: the cached value if still fresh, else a new one"""
+        hit, now = self.data.get(key), time.time()
+        if hit and now - hit[0] < self.every:
+            return hit[1], hit[0], ""
+        f = self.failed.get(key)
+        if f and now - f[0] < 2:                     # one that just failed (e.g. while this request waited on it): not again yet
+            return (hit[1], hit[0], f[1]) if hit else (None, 0, f[1])
+        try:
+            v = convert(self.c.get(path, self.reserve))
+        except ApiError as e:
+            self.failed[key] = (time.time(), str(e))
+            return (hit[1], hit[0], str(e)) if hit else (None, 0, str(e))
+        self.failed.pop(key, None)
+        self.data[key] = (time.time(), v)
+        return v, self.data[key][0], ""
 
     def expire(self, max_age):
         with self.lock:
             now = time.time()
             for k in [k for k, v in self.data.items() if now - v[0] > max_age]:
                 del self.data[k]
+            for k in [k for k, v in self.failed.items() if now - v[0] > 60]:
+                del self.failed[k]
             if len(self.locks) > 2000:
                 self.locks.clear()
 
@@ -217,12 +248,13 @@ class Live:
     def __init__(self, airports):
         self.c = Client()
         self.airports = airports
-        self.sessions = Cached(self.c, 600, reserve=0)
-        self.flights = Cached(self.c, 15, reserve=0)          # the flight lists get the whole budget
-        self.world = Cached(self.c, 60)
-        self.atc = Cached(self.c, 60)
+        # stale: answered at once while a new one comes in the background (see Cached), so a page doesn't wait on them
+        self.sessions = Cached(self.c, 600, reserve=0, stale=LIVE_MAX_AGE)
+        self.flights = Cached(self.c, 15, reserve=0, stale=25)  # the flight lists get the whole budget
+        self.world = Cached(self.c, 60, stale=LIVE_MAX_AGE)
+        self.atc = Cached(self.c, 60, stale=180)
         self.plans = Cached(self.c, 60)
-        self.allplans = Cached(self.c, 60)                    # every flight's plan, for origins and destinations (v3 only)
+        self.allplans = Cached(self.c, 60, stale=LIVE_MAX_AGE)  # every flight's plan, for origins and destinations (v3 only)
         self.allplans_off = 0.0                               # when that last failed: not asked again for 10 min
         self.plan_ends_seen = {}                              # flight -> (when, origin, destination) from a selected flight's plan
         self.rwy_grid = None                                  # (lat, lon) degree cell -> airports with runways, built on first use
@@ -230,7 +262,7 @@ class Live:
         self.atis = Cached(self.c, 60)
         self.logs = Cached(self.c, 300)                       # a flight's logbook entry: user data, 5 min minimum
         self.log_miss = {}                                    # (user, flight) -> when the API last had no entry (404): asked again after 5 min
-        self.liveries = Cached(self.c, 3600)
+        self.liveries = Cached(self.c, 3600, stale=2 * 3600)
         self.conv = {}             # (server key, fetch time) -> converted flight list, so it's built once per fetch
         threading.Thread(target=self.janitor, daemon=True).start()
 
@@ -379,6 +411,13 @@ class Live:
         s, err = self.session(key)
         if not s:
             return None, [], 0, err or "no servers"
+        # nothing yet for what a list is converted with (just started, or nobody's looked in 50 min): fetch it alongside
+        # the list rather than one after another once the list is in; convert() then waits on those fetches
+        if self.flights.due(s["id"]):
+            for c, k, fn in ((self.liveries, "l", self.livery_names), (self.world, s["id"], lambda: self.status(s)),
+                             (self.allplans, s["id"], lambda: self.plan_ends(s))):
+                if not c.has(k):
+                    threading.Thread(target=fn, daemon=True).start()
         raw, t, err = self.flights.get(s["id"], f"/sessions/{s['id']}/flights")
         if raw is None:
             return s, [], 0, err
