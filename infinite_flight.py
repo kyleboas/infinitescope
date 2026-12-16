@@ -304,14 +304,17 @@ class Live:
         s = next((o for o in srv if o["key"] == key), None) or next((o for o in srv if o["key"] == "expert"), None)
         return s, err
 
-    def livery_names(self):
+    def livery_names(self, wait=True):
+        if not wait and not self.liveries.has("l"):
+            return {}
         v, _, _ = self.liveries.get("l", "/aircraft/liveries",
                                     lambda r: {x["id"]: (x.get("aircraftName") or "", x.get("liveryName") or "") for x in r or []})
         return v or {}
 
     # ---------------------------------------------------------------- flights
-    def status(self, s):
-        """world status: per-flight [origin, destination] from flight plans, and the open ATC frequencies"""
+    def status(self, s, wait=True):
+        """world status: per-flight [origin, destination] from flight plans, and the open ATC frequencies.
+        Without `wait`, only what's already cached (nothing waits on a fetch still on its way)"""
         def conv(r):
             orig, dest = {}, {}
             for ap in r or []:
@@ -320,11 +323,11 @@ class Live:
                 for f in ap.get("inboundFlights") or []:
                     dest[f] = ap["airportIcao"]
             return {"orig": orig, "dest": dest}
-        v, _, _ = self.world.get(s["id"], f"/sessions/{s['id']}/world", conv)
+        v = self.world.get(s["id"], f"/sessions/{s['id']}/world", conv)[0] if wait or self.world.has(s["id"]) else None
         v = v or {"orig": {}, "dest": {}}
         # a filed plan's first and last airports win: the world status leaves out some flights whose plan ends at the
         # airport (with AP+ on, for one); every flight's plan on v3, else the plans of flights someone has selected
-        p = self.plan_ends(s) or {"orig": {}, "dest": {}}
+        p = (self.plan_ends(s) if wait or self.allplans.has(s["id"]) else None) or {"orig": {}, "dest": {}}
         orig, dest = {**v["orig"], **p["orig"]}, {**v["dest"], **p["dest"]}
         for fid, (_, o, d) in list(self.plan_ends_seen.items()):
             if o:
@@ -423,7 +426,9 @@ class Live:
         if not s:
             return None, [], 0, err or "no servers"
         # nothing yet for what a list is converted with (just started, or nobody's looked in 50 min): fetch it alongside
-        # the list rather than one after another once the list is in; convert() then waits on those fetches
+        # the list rather than one after another once the list is in. convert() doesn't wait on them: the globe's dots need
+        # none of it, so a list that comes first goes out without liveries or origins and destinations, and the next
+        # list (15 s on) has them
         if self.flights.due(s["id"]):
             for c, k, fn in ((self.liveries, "l", self.livery_names), (self.world, s["id"], lambda: self.status(s)),
                              (self.allplans, s["id"], lambda: self.plan_ends(s))):
@@ -443,7 +448,7 @@ class Live:
         return [o or "", ao[5] if ao else None, ao[6] if ao else None, d or "", ad[5] if ad else None, ad[6] if ad else None]
 
     def convert(self, s, raw, t):
-        names, st = self.livery_names(), self.status(s)
+        names, st = self.livery_names(wait=False), self.status(s, wait=False)
         out = []
         for f in raw:
             lat, lon = f.get("latitude"), f.get("longitude")
