@@ -12,7 +12,8 @@ are built in here:
   - one in-memory cache per request, replaced on refresh, never written to disk or logged, and dropped
     50 minutes after it was fetched (the rule is 1 hour);
   - minimum intervals: sessions 10 min, flights 15 s, ATC, world status and (v3 only) all flights' plans 60 s, a flight's plan or route
-    60 s and only when someone selects it, its logbook entry (user data) 5 min and only on selection,
+    60 s and only when someone selects it (or, for a plan, at most every 10 min for a flight in view with no destination known,
+    from what's left of the minute's budget), its logbook entry (user data) 5 min and only on selection,
     ATIS 60 s and only for the airport someone opens, reference data (aircraft and liveries) 60 min;
   - nothing is fetched unless a page asks for it, and the page stops asking after 15 minutes without
     user input, so polling stops when nobody is watching;
@@ -37,6 +38,7 @@ from scope.weather import Atis
 API = os.environ.get("IF_API_BASE", "https://api.infiniteflight.com")   # override only for local tests
 TOKEN_URL = API + "/auth/v2/connect/token"
 UA = {"User-Agent": "infinitescope/1", "Accept": "application/json"}
+PLAN_RETRY = 10 * 60          # a flight in view with no destination: its plan asked in the background at most this often
 LIVE_MAX_AGE = 50 * 60         # drop any cached live response this old, whether or not anyone asked again
 WORLDS = {1: "casual", 2: "training", 3: "expert"}
 FREQ = {0: "Ground", 1: "Tower", 2: "Unicom", 3: "Clearance", 4: "Approach", 5: "Departure", 6: "Center", 7: "ATIS"}
@@ -263,6 +265,11 @@ class Live:
         self.allplans = Cached(self.c, 60, stale=LIVE_MAX_AGE)  # every flight's plan, for origins and destinations (v3 only)
         self.allplans_off = 0.0                               # when that last failed: not asked again for 10 min
         self.plan_ends_seen = {}                              # flight -> (when, origin, destination) from a selected flight's plan
+        # flights in view with no destination known (v2: no all-plans endpoint, and the world status leaves out Autopilot+
+        # flights): their own plans, fetched in the background from what's left of the minute's budget (see want_plans)
+        self.plan_tried = {}                                  # flight -> when its plan was last asked in the background
+        self.plan_sent = []                                   # times of those requests in the last minute
+        self.plan_busy = threading.Lock()
         self.rwy_grid = None                                  # (lat, lon) degree cell -> airports with runways, built on first use
         self.routes = Cached(self.c, 60)
         self.atis = Cached(self.c, 60)
@@ -283,6 +290,8 @@ class Live:
             self.liveries.expire(2 * 3600)
             for k in [k for k, v in self.plan_ends_seen.items() if time.time() - v[0] > LIVE_MAX_AGE]:
                 self.plan_ends_seen.pop(k, None)
+            for k in [k for k, v in list(self.plan_tried.items()) if time.time() - v > PLAN_RETRY]:
+                self.plan_tried.pop(k, None)
             for k in [k for k, v in list(self.world_made.items()) if time.time() - v[1] > LIVE_MAX_AGE]:
                 self.world_made.pop(k, None)
             for k in [k for k, v in list(self.areas.items()) if time.time() - v[2]["t"] > LIVE_MAX_AGE]:
@@ -387,29 +396,32 @@ class Live:
                                     best = (score, ap[0])
         return best[1] if best else near[1] if near else None
 
+    @staticmethod
+    def plan_fixes(fp):
+        """a plan's fixes [name, lat, lon], procedures' fixes included, and those with no position (an Autopilot+ plan's
+        final fix, its destination airport, can have none)"""
+        out = []
+
+        def walk(items):
+            for it in items or []:
+                if it.get("children"):
+                    walk(it["children"])
+                else:
+                    loc = it.get("location") or {}
+                    out.append([it.get("identifier") or it.get("name") or "", loc.get("latitude"), loc.get("longitude")])
+        walk((fp or {}).get("flightPlanItems"))
+        return out or [[w, None, None] for w in (fp or {}).get("waypoints") or [] if isinstance(w, str)]
+
     def plan_ends(self, s):
         """per-flight origin and destination from every flight's filed plan (GET /sessions/{id}/flightplans: v3 only, v2 says 404)"""
         if not self.c.base.endswith("/v3") or time.time() < self.allplans_off:
             return None
 
-        def fixes(fp):
-            out = []
-
-            def walk(items):
-                for it in items or []:
-                    if it.get("children"):
-                        walk(it["children"])
-                    else:
-                        loc = it.get("location") or {}
-                        out.append([it.get("identifier") or it.get("name") or "", loc.get("latitude"), loc.get("longitude")])
-            walk(fp.get("flightPlanItems"))
-            return out or [[w, None, None] for w in fp.get("waypoints") or [] if isinstance(w, str)]
-
         def conv(r):
             orig, dest = {}, {}
             for fp in r or []:
                 fid = fp.get("flightId")
-                o, d = self.ends_of(fixes(fp))
+                o, d = self.ends_of(self.plan_fixes(fp))
                 if fid and o:
                     orig[fid] = o
                 if fid and d:
@@ -485,6 +497,8 @@ class Live:
             d = gc_nm(lat, lon, a["lat"], a["lon"])
             if d <= nm:
                 out.append({**{k: v for k, v in a.items() if k != "uid"}, "dist": round(d, 1)})
+        if s:
+            self.want_plans(s, out)
         ans = {"ok": bool(t) and not err, "err": err, "t": t, "src": "Infinite Flight Live API", "srv": s and {k: s[k] for k in ("key", "name", "users")},
                "center": [round(lat, 3), round(lon, 3)], "nm": round(nm), "aircraft": out}
         if acs:
@@ -556,36 +570,86 @@ class Live:
         v, _, err = self.atis.get((s["id"], icao), f"/sessions/{s['id']}/airport/{icao}/atis")
         return v if isinstance(v, str) else None
 
-    def flight(self, key, fid):
-        s, _ = self.session(key)
-        if not s or not UUID.fullmatch(fid):
-            return {"ok": False}
+    @staticmethod
+    def plan_conv(r):
+        pts, procs = [], []
 
-        def plan(r):
-            pts, procs = [], []
+        def walk(items, proc):
+            for it in items or []:
+                if it.get("children"):
+                    procs.append([it.get("name") or it.get("identifier") or "", PROC_TYPES.get(it.get("type"), "procedure")])
+                    walk(it["children"], it.get("name") or proc)
+                    continue
+                loc = it.get("location") or {}
+                la, lo = loc.get("latitude"), loc.get("longitude")
+                if la is None or lo is None or (abs(la) < 1e-6 and abs(lo) < 1e-6):
+                    continue
+                pts.append([it.get("name") or it.get("identifier") or "", round(la, 5), round(lo, 5), it.get("altitude", -1), proc or ""])
+        walk((r or {}).get("flightPlanItems"), "")
+        alts = [p[3] for p in pts if isinstance(p[3], (int, float)) and p[3] > 0]
+        return {"ifr": (r or {}).get("flightPlanType") == 1, "pts": pts, "procs": procs,
+                "cruise": max(alts) if alts else None, "updated": parse_t((r or {}).get("lastUpdate"))}
 
-            def walk(items, proc):
-                for it in items or []:
-                    if it.get("children"):
-                        procs.append([it.get("name") or it.get("identifier") or "", PROC_TYPES.get(it.get("type"), "procedure")])
-                        walk(it["children"], it.get("name") or proc)
-                        continue
-                    loc = it.get("location") or {}
-                    la, lo = loc.get("latitude"), loc.get("longitude")
-                    if la is None or lo is None or (abs(la) < 1e-6 and abs(lo) < 1e-6):
-                        continue
-                    pts.append([it.get("name") or it.get("identifier") or "", round(la, 5), round(lo, 5), it.get("altitude", -1), proc or ""])
-            walk((r or {}).get("flightPlanItems"), "")
-            alts = [p[3] for p in pts if isinstance(p[3], (int, float)) and p[3] > 0]
-            return {"ifr": (r or {}).get("flightPlanType") == 1, "pts": pts, "procs": procs,
-                    "cruise": max(alts) if alts else None, "updated": parse_t((r or {}).get("lastUpdate"))}
-        p, _, perr = self.plans.get((s["id"], fid), f"/sessions/{s['id']}/flights/{fid}/flightplan", plan)
-        if p and p["pts"]:
-            o, d = self.ends_of([x[:3] for x in p["pts"]])
+    def plan_of(self, s, fid):
+        """(a flight's plan, error), its origin and destination kept for the flight lists (plan_ends_seen)"""
+        p, _, perr = self.plans.get((s["id"], fid), f"/sessions/{s['id']}/flights/{fid}/flightplan",
+                                    lambda r: (self.note_ends(fid, r), self.plan_conv(r))[1])
+        return p, perr
+
+    def note_ends(self, fid, r):
+        """keep the origin and destination of a flight's plan (as it came from the API) for the flight lists"""
+        fx = self.plan_fixes(r)
+        if fx:
+            o, d = self.ends_of(fx)
             if o or d:
                 if len(self.plan_ends_seen) > 5000:
                     self.plan_ends_seen.clear()
                 self.plan_ends_seen[fid] = (time.time(), o, d)
+
+    def want_plans(self, s, acs):
+        """Flights in an area a page asked for with no destination known (Autopilot+ ones, mostly: the world status leaves
+        them out of its inbound lists, and v2 has no all-plans endpoint): their own plans, nearest first, in the background,
+        so they show as arrivals at the airport their plan ends at. Only from what the minute's budget has left after
+        `reserve` (the flight lists, world status and ATC come first), at most a fifth of it, and each flight's plan at most
+        every 10 min; the destination shows from the next flight list on."""
+        if not self.c.configured or self.plan_busy.locked():
+            return
+        now = time.time()
+        if self.c.base.endswith("/v3") and now >= self.allplans_off and self.allplans.has(s["id"]):
+            return                                   # every flight's plan is there already
+        want = [a for a in acs if not a["ground"] and not (a["route"] and a["route"][3])
+                and now - self.plan_tried.get(a["id"], 0) > PLAN_RETRY]
+        if not want:
+            return
+        want.sort(key=lambda a: a.get("dist", 0))
+
+        def run():
+            try:
+                for a in want[:8]:
+                    t = time.time()
+                    self.plan_sent = [x for x in self.plan_sent if t - x < 60]
+                    if len(self.plan_sent) >= max(2, self.c.rpm // 5):
+                        return
+                    try:
+                        r = self.c.get(f"/sessions/{s['id']}/flights/{a['id']}/flightplan", reserve=max(8, self.c.rpm // 3))
+                    except ApiError as e:
+                        if str(e) in ("busy", "rate limited"):
+                            return
+                        r = None
+                    self.plan_sent.append(t)
+                    self.plan_tried[a["id"]] = t
+                    if r is not None:
+                        self.note_ends(a["id"], r)
+            finally:
+                self.plan_busy.release()
+        if self.plan_busy.acquire(blocking=False):
+            threading.Thread(target=run, daemon=True).start()
+
+    def flight(self, key, fid):
+        s, _ = self.session(key)
+        if not s or not UUID.fullmatch(fid):
+            return {"ok": False}
+        p, perr = self.plan_of(s, fid)
         out = {"ok": True, "plan": p, "planErr": perr, **self.logbook(key, fid)}
         if s["key"] in ("expert", "training"):      # IF keeps flown routes only on these two
             r, _, rerr = self.routes.get((s["id"], fid), f"/sessions/{s['id']}/flights/{fid}/route",
