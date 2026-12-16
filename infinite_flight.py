@@ -19,6 +19,8 @@ are built in here:
   - a 429 pauses every request for its Retry-After.
 """
 import calendar
+import functools
+import gzip
 import json
 import math
 import os
@@ -235,6 +237,7 @@ TYPES = [(r"A-10", "A10"), (r"A220-100|A220-1", "BCS1"), (r"A220-300|A220", "BCS
          (r"Pilatus|PC-?12", "PC12"), (r"DA62", "DA62"), (r"DA42", "DA42"), (r"Decathlon", "BL8"), (r"Twin Otter|DHC-6", "DHC6")]
 
 
+@functools.lru_cache(maxsize=2048)      # a few hundred aircraft names, each tried against all of TYPES once, not once per flight
 def type_code(name):
     for pat, code in TYPES:
         if re.search(pat, name or "", re.I):
@@ -250,7 +253,10 @@ class Live:
         self.airports = airports
         # stale: answered at once while a new one comes in the background (see Cached), so a page doesn't wait on them
         self.sessions = Cached(self.c, 600, reserve=0, stale=LIVE_MAX_AGE)
-        self.flights = Cached(self.c, 15, reserve=0, stale=25)  # the flight lists get the whole budget
+        # the flight lists get the whole budget. One up to 5 min old is answered at once while the next comes in (the page
+        # has each answer's time, t, and allows for the whole list being that old), so after a quiet spell nobody waits on
+        # Infinite Flight; older than that, the request waits for a new one
+        self.flights = Cached(self.c, 15, reserve=0, stale=300)
         self.world = Cached(self.c, 60, stale=LIVE_MAX_AGE)
         self.atc = Cached(self.c, 60, stale=180)
         self.plans = Cached(self.c, 60)
@@ -263,7 +269,10 @@ class Live:
         self.logs = Cached(self.c, 300)                       # a flight's logbook entry: user data, 5 min minimum
         self.log_miss = {}                                    # (user, flight) -> when the API last had no entry (404): asked again after 5 min
         self.liveries = Cached(self.c, 3600, stale=2 * 3600)
-        self.conv = {}             # (server key, fetch time) -> converted flight list, so it's built once per fetch
+        # made once per flight list, so every request until the next list gets the same objects (and bytes, for an ETag):
+        self.world_made = {}       # server key -> (list, fetch time, worldwide JSON, gzipped)
+        self.world_lock = threading.Lock()
+        self.areas = {}            # (server key, lat, lon, nm) -> (list, error, answer) of an area the page asked for
         threading.Thread(target=self.janitor, daemon=True).start()
 
     def janitor(self):
@@ -274,8 +283,10 @@ class Live:
             self.liveries.expire(2 * 3600)
             for k in [k for k, v in self.plan_ends_seen.items() if time.time() - v[0] > LIVE_MAX_AGE]:
                 self.plan_ends_seen.pop(k, None)
-            for k in [k for k in self.conv if time.time() - k[1] > LIVE_MAX_AGE]:
-                self.conv.pop(k, None)
+            for k in [k for k, v in list(self.world_made.items()) if time.time() - v[1] > LIVE_MAX_AGE]:
+                self.world_made.pop(k, None)
+            for k in [k for k, v in list(self.areas.items()) if time.time() - v[2]["t"] > LIVE_MAX_AGE]:
+                self.areas.pop(k, None)
 
     # ---------------------------------------------------------------- servers
     def servers(self):
@@ -418,15 +429,11 @@ class Live:
                              (self.allplans, s["id"], lambda: self.plan_ends(s))):
                 if not c.has(k):
                     threading.Thread(target=fn, daemon=True).start()
-        raw, t, err = self.flights.get(s["id"], f"/sessions/{s['id']}/flights")
-        if raw is None:
+        # converted as it comes in, by whichever thread fetched it (the background one, for a list that was due), once per list
+        acs, t, err = self.flights.get(s["id"], f"/sessions/{s['id']}/flights", lambda raw: self.convert(s, raw, time.time()))
+        if acs is None:
             return s, [], 0, err
-        ck = (s["key"], t)
-        if ck not in self.conv:
-            for k in [k for k in self.conv if k[0] == s["key"]]:
-                del self.conv[k]
-            self.conv[ck] = self.convert(s, raw, t)
-        return s, self.conv[ck], t, err
+        return s, acs, t, err
 
     def route_of(self, st, fid):
         o, d = st["orig"].get(fid), st["dest"].get(fid)
@@ -459,6 +466,12 @@ class Live:
         s, acs, t, err = self.flight_list(key)
         if not self.c.configured:
             err = "no API key"
+        # the page asks for areas on a grid: the same one again on the same list is the same answer object (the server
+        # then encodes it once)
+        ak = (s and s["key"], lat, lon, nm)
+        hit = self.areas.get(ak)
+        if hit and hit[0] is acs and hit[1] == err:
+            return hit[2]
         dlat = nm / 60 + 0.1
         out = []
         for a in acs:
@@ -467,14 +480,30 @@ class Live:
             d = gc_nm(lat, lon, a["lat"], a["lon"])
             if d <= nm:
                 out.append({**{k: v for k, v in a.items() if k != "uid"}, "dist": round(d, 1)})
-        return {"ok": bool(t) and not err, "err": err, "t": t, "src": "Infinite Flight Live API", "srv": s and {k: s[k] for k in ("key", "name", "users")},
-                "center": [round(lat, 3), round(lon, 3)], "nm": round(nm), "aircraft": out}
+        ans = {"ok": bool(t) and not err, "err": err, "t": t, "src": "Infinite Flight Live API", "srv": s and {k: s[k] for k in ("key", "name", "users")},
+               "center": [round(lat, 3), round(lon, 3)], "nm": round(nm), "aircraft": out}
+        if acs:
+            if len(self.areas) > 1000:
+                self.areas.clear()
+            self.areas[ak] = (acs, err, ans)
+        return ans
 
     def everywhere(self, key):
+        """(JSON, gzipped) of every flight on the server: made once per flight list, so each request until the next list
+        gets the same bytes"""
         s, acs, t, err = self.flight_list(key)
-        ac = [[a["id"], a["lat"], a["lon"], round(a["hdg"]), a["gs"], round(a["alt"] / 100), int(a["ts"]), a["cs"], 1 if a["ground"] else 0]
-              for a in acs]
-        return {"ok": bool(t), "t": t, "every": 15, "src": "Infinite Flight", "ac": ac, "est": []}
+        k = s and s["key"]
+        with self.world_lock:                        # requests that come in together wait for one to make it
+            hit = self.world_made.get(k)
+            if hit and hit[0] is acs:
+                return hit[2], hit[3]
+            ac = [[a["id"], a["lat"], a["lon"], round(a["hdg"]), a["gs"], round(a["alt"] / 100), int(a["ts"]), a["cs"], 1 if a["ground"] else 0]
+                  for a in acs]
+            body = json.dumps({"ok": bool(t), "t": t, "every": 15, "src": "Infinite Flight", "ac": ac, "est": []}, separators=(",", ":")).encode()
+            gz = gzip.compress(body, 5)
+            if acs:
+                self.world_made[k] = (acs, t, body, gz)
+            return body, gz
 
     # ---------------------------------------------------------------- ATC, ATIS, one flight
     def atc_list(self, key):
@@ -609,8 +638,7 @@ class World:
         self.live = live
 
     def get(self, server=""):
-        body = json.dumps(self.live.everywhere(server), separators=(",", ":")).encode()
-        return body, None
+        return self.live.everywhere(server)
 
 
 class IFAtis:
