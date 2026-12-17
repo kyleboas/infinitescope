@@ -38,7 +38,7 @@ no aircraft details, ACARS, boats, timelapses or flight history (Infinite Flight
   (`scope/hazards.py`, from aviationweather.gov), since Infinite Flight flies real-world weather.
 - **Infinite Flight's API rules** ([usage and data rules](https://infiniteflight.com/guide/developer-reference/api-rules/usage-and-data-rules))
   are built in (`infinite_flight.py`):
-  - one shared in-memory cache, never written to disk or logged, and dropped after 50 minutes;
+  - one shared in-memory cache, never written to disk or logged, and dropped after 50 minutes (the liveries, asked once an hour, after an hour), and nothing older answered meanwhile;
   - minimum intervals: flights 15 s, ATC, world status and (v3 only) all flights' plans 60 s, a flight's logbook entry 5 min,
     sessions 10 min, aircraft/liveries 60 min; a flight's plan, route or logbook only when someone selects it, except the
     plan of a flight with no destination known: at most every 10 min, and only from what the minute's budget has left;

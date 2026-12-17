@@ -151,25 +151,32 @@ class Client:
 class Cached:
     """one cached response per key, kept for `every` seconds; refreshed only when asked for after that.
     With `stale`, a value up to that old is still answered at once while a fresh one is fetched in the background,
-    so the request that finds it due doesn't wait for Infinite Flight."""
+    so the request that finds it due doesn't wait for Infinite Flight. Nothing older than `max_age` is ever answered,
+    whenever the janitor next drops it (IF's rule: no response kept past an hour)."""
 
-    def __init__(self, client, every, reserve=4, stale=0):
+    def __init__(self, client, every, reserve=4, stale=0, max_age=None):
         self.c, self.every, self.reserve, self.stale = client, every, reserve, stale
+        self.max_age = max_age or LIVE_MAX_AGE
         self.data = {}             # key -> (time.time() fetched, value)
         self.failed = {}           # key -> (time.time(), error) of the last failed fetch
         self.locks, self.lock = {}, threading.Lock()
 
+    def hit(self, key):
+        """(fetch time, value), or None when there's none, or it's past max_age"""
+        h = self.data.get(key)
+        return h if h and time.time() - h[0] < self.max_age else None
+
     def has(self, key):
-        return key in self.data
+        return self.hit(key) is not None
 
     def due(self, key):
-        hit = self.data.get(key)
+        hit = self.hit(key)
         return not hit or time.time() - hit[0] >= self.every
 
     def get(self, key, path, convert=lambda x: x):
         with self.lock:
             lk = self.locks.setdefault(key, threading.Lock())
-        hit = self.data.get(key)
+        hit = self.hit(key)
         if hit and self.every <= time.time() - hit[0] < self.stale:
             if lk.acquire(blocking=False):           # unless a fetch is already on its way
                 def run():
@@ -184,7 +191,7 @@ class Cached:
 
     def fetch(self, key, path, convert):
         """with the key's lock held: the cached value if still fresh, else a new one"""
-        hit, now = self.data.get(key), time.time()
+        hit, now = self.hit(key), time.time()
         if hit and now - hit[0] < self.every:
             return hit[1], hit[0], ""
         f = self.failed.get(key)
@@ -275,7 +282,8 @@ class Live:
         self.atis = Cached(self.c, 60)
         self.logs = Cached(self.c, 300)                       # a flight's logbook entry: user data, 5 min minimum
         self.log_miss = {}                                    # (user, flight) -> when the API last had no entry (404): asked again after 5 min
-        self.liveries = Cached(self.c, 3600, stale=2 * 3600)
+        # reference data: asked at most once an hour, and kept no longer than that (an hour old, it's dropped and due at once)
+        self.liveries = Cached(self.c, 3600, max_age=3600)
         # made once per flight list, so every request until the next list gets the same objects (and bytes, for an ETag):
         self.world_made = {}       # server key -> (list, fetch time, worldwide JSON, gzipped)
         self.world_lock = threading.Lock()
@@ -287,7 +295,7 @@ class Live:
             time.sleep(60)
             for c in (self.sessions, self.flights, self.world, self.atc, self.plans, self.allplans, self.routes, self.atis, self.logs):
                 c.expire(LIVE_MAX_AGE)
-            self.liveries.expire(2 * 3600)
+            self.liveries.expire(3600)
             for k in [k for k, v in self.plan_ends_seen.items() if time.time() - v[0] > LIVE_MAX_AGE]:
                 self.plan_ends_seen.pop(k, None)
             # kept well past PLAN_RETRY, so the ones asked longest ago go last (not first again, as if never asked)
