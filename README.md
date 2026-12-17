@@ -23,9 +23,10 @@ no aircraft details, ACARS, boats, timelapses or flight history (Infinite Flight
   With no ATIS open in game, the real airport's FAA D-ATIS (US airports) picks the runways in use and their procedures.
 - **Flight plans:** each aircraft's origin and destination come from its filed plan, so ARR / DEP use
   that first (a plan ending on an approach's fixes, as Autopilot+ files it, goes to the airport whose runway its last
-  leg lines up with). A flight in view whose destination isn't known (Autopilot+ flights are left out of the world status,
-  and v2 has no all-plans endpoint) has its own plan asked in the background, nearest first, so it shows as an arrival
-  at the airport its plan ends at. Selecting an aircraft shows its pilot, livery and full plan (dashed). On Expert and
+  leg lines up with). A flight whose destination isn't known (Autopilot+ flights are left out of the world status,
+  and v2 has no all-plans endpoint) has its own plan asked in the background, those in view first, so it shows as an
+  arrival at the airport its plan ends at, however far out: the worldwide dots carry each flight's origin and destination,
+  so a zoomed-out ARR / DEP view picks them out too. Selecting an aircraft shows its pilot, livery and full plan (dashed). On Expert and
   Training it also shows the route it has flown (blue), from Infinite Flight.
 - **Aircraft and flight card:** selecting an aircraft (zoomed out, clicking a dot zooms in on it) shows its
   aircraft, livery, type and pilot; altitude, vertical speed, ground speed, track and heading; origin and destination,
@@ -40,7 +41,7 @@ no aircraft details, ACARS, boats, timelapses or flight history (Infinite Flight
   - one shared in-memory cache, never written to disk or logged, and dropped after 50 minutes;
   - minimum intervals: flights 15 s, ATC, world status and (v3 only) all flights' plans 60 s, a flight's logbook entry 5 min,
     sessions 10 min, aircraft/liveries 60 min; a flight's plan, route or logbook only when someone selects it, except the
-    plan of a flight in view with no destination known: at most every 10 min, and only from what the minute's budget has left;
+    plan of a flight with no destination known: at most every 10 min, and only from what the minute's budget has left;
   - a 429 pauses all requests for its `Retry-After`;
   - history trails cover only the last 30 seconds and live only in the page's memory, never on the server;
   - the page stops polling while hidden and after 15 minutes without input.

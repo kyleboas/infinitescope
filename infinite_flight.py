@@ -12,7 +12,7 @@ are built in here:
   - one in-memory cache per request, replaced on refresh, never written to disk or logged, and dropped
     50 minutes after it was fetched (the rule is 1 hour);
   - minimum intervals: sessions 10 min, flights 15 s, ATC, world status and (v3 only) all flights' plans 60 s, a flight's plan or route
-    60 s and only when someone selects it (or, for a plan, at most every 10 min for a flight in view with no destination known,
+    60 s and only when someone selects it (or, for a plan, at most every 10 min for a flight with no destination known,
     from what's left of the minute's budget), its logbook entry (user data) 5 min and only on selection,
     ATIS 60 s and only for the airport someone opens, reference data (aircraft and liveries) 60 min;
   - nothing is fetched unless a page asks for it, and the page stops asking after 15 minutes without
@@ -498,7 +498,7 @@ class Live:
             if d <= nm:
                 out.append({**{k: v for k, v in a.items() if k != "uid"}, "dist": round(d, 1)})
         if s:
-            self.want_plans(s, out)
+            self.want_plans(s, out, acs)
         ans = {"ok": bool(t) and not err, "err": err, "t": t, "src": "Infinite Flight Live API", "srv": s and {k: s[k] for k in ("key", "name", "users")},
                "center": [round(lat, 3), round(lon, 3)], "nm": round(nm), "aircraft": out}
         if acs:
@@ -511,13 +511,17 @@ class Live:
         """(JSON, gzipped) of every flight on the server: made once per flight list, so each request until the next list
         gets the same bytes"""
         s, acs, t, err = self.flight_list(key)
+        if s:
+            self.want_plans(s, [], acs)
         k = s and s["key"]
         with self.world_lock:                        # requests that come in together wait for one to make it
             hit = self.world_made.get(k)
             if hit and hit[0] is acs:
                 return hit[2], hit[3]
-            ac = [[a["id"], a["lat"], a["lon"], round(a["hdg"]), a["gs"], round(a["alt"] / 100), int(a["ts"]), a["cs"], 1 if a["ground"] else 0]
-                  for a in acs]
+            # then each flight's origin and destination ('' when not known), so a zoomed-out ARR / DEP view picks out
+            # an airport's arrivals and departures however far away
+            ac = [[a["id"], a["lat"], a["lon"], round(a["hdg"]), a["gs"], round(a["alt"] / 100), int(a["ts"]), a["cs"], 1 if a["ground"] else 0,
+                   (a["route"] or ("", 0, 0, ""))[0], (a["route"] or ("", 0, 0, ""))[3]] for a in acs]
             body = json.dumps({"ok": bool(t), "t": t, "every": 15, "src": "Infinite Flight", "ac": ac, "est": []}, separators=(",", ":")).encode()
             gz = gzip.compress(body, 5)
             if acs:
@@ -606,29 +610,34 @@ class Live:
                     self.plan_ends_seen.clear()
                 self.plan_ends_seen[fid] = (time.time(), o, d)
 
-    def want_plans(self, s, acs):
-        """Flights in an area a page asked for with no destination known (Autopilot+ ones, mostly: the world status leaves
-        them out of its inbound lists, and v2 has no all-plans endpoint): their own plans, nearest first, in the background,
-        so they show as arrivals at the airport their plan ends at. Only from what the minute's budget has left after
-        `reserve` (the flight lists, world status and ATC come first), at most a fifth of it, and each flight's plan at most
-        every 10 min; the destination shows from the next flight list on."""
+    def want_plans(self, s, near, acs):
+        """Airborne flights with no destination known (Autopilot+ ones, mostly: the world status leaves them out of its
+        inbound lists, and v2 has no all-plans endpoint): their own plans, in the background, so they show as arrivals at
+        the airport their plan ends at, however far out. Those in the area a page asked for (`near`) first, nearest first,
+        then the rest of the server's (`acs`), the ones asked longest ago first. Only from what the minute's budget has
+        left after `reserve` (the flight lists, world status and ATC come first), at most a third of it, and each flight's
+        plan at most every 10 min; the destination shows from the next flight list on."""
         if not self.c.configured or self.plan_busy.locked():
             return
         now = time.time()
         if self.c.base.endswith("/v3") and now >= self.allplans_off and self.allplans.has(s["id"]):
             return                                   # every flight's plan is there already
-        want = [a for a in acs if not a["ground"] and not (a["route"] and a["route"][3])
-                and now - self.plan_tried.get(a["id"], 0) > PLAN_RETRY]
+        def unknown(xs):
+            return [a for a in xs if not a["ground"] and not (a["route"] and a["route"][3])
+                    and now - self.plan_tried.get(a["id"], 0) > PLAN_RETRY]
+        want = sorted(unknown(near), key=lambda a: a.get("dist", 0))
+        if len(want) < 8:
+            ids = {a["id"] for a in want}
+            want += sorted((a for a in unknown(acs) if a["id"] not in ids), key=lambda a: self.plan_tried.get(a["id"], 0))[:8 - len(want)]
         if not want:
             return
-        want.sort(key=lambda a: a.get("dist", 0))
 
         def run():
             try:
                 for a in want[:8]:
                     t = time.time()
                     self.plan_sent = [x for x in self.plan_sent if t - x < 60]
-                    if len(self.plan_sent) >= max(2, self.c.rpm // 5):
+                    if len(self.plan_sent) >= max(2, self.c.rpm // 3):
                         return
                     try:
                         r = self.c.get(f"/sessions/{s['id']}/flights/{a['id']}/flightplan", reserve=max(8, self.c.rpm // 3))
