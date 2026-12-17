@@ -72,11 +72,29 @@ The install also sets up `infinitescope-update.timer`: every minute it pulls `sc
 GitHub and restarts the site if either changed, so pushing to `main` deploys within about a minute
 (`journalctl -u infinitescope-update` shows each deploy).
 
+## Cloudflare Workers
+
+infinitescope also runs as a Cloudflare Worker (`worker/`, `wrangler.jsonc`): scope's Worker with `worker/live.ts`,
+which is `infinite_flight.py` in TypeScript with the same answers. All of Infinite Flight's data goes through one
+Durable Object (`IFLive`), so there is still one in-memory cache and one requests-per-minute budget for every visitor,
+and IF's rules above hold as they do here: nothing is written to its storage, to Cloudflare's cache or to a log, and
+Cloudflare drops the object, memory and all, soon after the last request. The credentials are the Worker's secrets
+(`IF_API_KEY`, or `IF_CLIENT_ID` and `IF_CLIENT_SECRET`; set in the dashboard, never in the repo), and `IF_RPM` a
+plain variable. Cloudflare's Workers Builds deploys it on a push to `main` (`bash worker/build.sh`, then
+`npx wrangler deploy`). To try it, with the credentials in `infinitescope/.dev.vars` (git ignores it):
+
+```
+python3 scope/tools/build_site.py infinitescope infinitescope/dist --no-charts
+cd infinitescope && npx wrangler dev
+```
+
 ## Files
 
 ```
 site.py              the site's settings and which providers it uses
 infinite_flight.py   Infinite Flight Live API client: flights, ATC, ATIS, flight plans, under IF's API rules
+worker/              the Cloudflare Worker: live.ts (infinite_flight.py in TypeScript, in a Durable Object), build.sh
+wrangler.jsonc       its Cloudflare settings
 deploy/              system service install (credentials from agent-secrets via systemd LoadCredential)
 ```
 

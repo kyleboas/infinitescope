@@ -1,0 +1,21 @@
+// infinitescope's Cloudflare Worker. Workers Builds deploys it on a push to main: `bash worker/build.sh` (scope beside
+// this repo, its tools/build_site.py writing dist/), then `npx wrangler deploy`.
+//
+// Secrets (set in the dashboard, Worker -> Settings -> Variables and Secrets, never in this file): IF_API_KEY, or
+// IF_CLIENT_ID and IF_CLIENT_SECRET. IF_RPM (a plain variable) changes the requests-per-minute budget from 25.
+{
+  "name": "infinitescope",
+  "main": "worker/index.ts",
+  "compatibility_date": "2026-12-01",
+  "assets": {
+    "directory": "dist/public",
+    "binding": "ASSETS",
+    // the API, and the build's data (which only the worker reads), go to the worker first; anything else is a file
+    "run_worker_first": ["/api/*", "/_data/*"]
+  },
+  // Infinite Flight's data: one object, in memory only (no storage is ever written)
+  "durable_objects": { "bindings": [{ "name": "IF_LIVE", "class_name": "IFLive" }] },
+  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["IFLive"] }],
+  "observability": { "enabled": true }
+  // infinitescope.kyleboas.com still goes to coding through the tunnel; scope-cf domain infinitescope moves it here.
+}
