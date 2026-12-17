@@ -290,7 +290,8 @@ class Live:
             self.liveries.expire(2 * 3600)
             for k in [k for k, v in self.plan_ends_seen.items() if time.time() - v[0] > LIVE_MAX_AGE]:
                 self.plan_ends_seen.pop(k, None)
-            for k in [k for k, v in list(self.plan_tried.items()) if time.time() - v > PLAN_RETRY]:
+            # kept well past PLAN_RETRY, so the ones asked longest ago go last (not first again, as if never asked)
+            for k in [k for k, v in list(self.plan_tried.items()) if time.time() - v > LIVE_MAX_AGE]:
                 self.plan_tried.pop(k, None)
             for k in [k for k, v in list(self.world_made.items()) if time.time() - v[1] > LIVE_MAX_AGE]:
                 self.world_made.pop(k, None)
@@ -646,7 +647,8 @@ class Live:
                             return
                         r = None
                     self.plan_sent.append(t)
-                    self.plan_tried[a["id"]] = t
+                    # no plan filed (HTTP 400): not asked again for twice as long, leaving more of the budget for the rest
+                    self.plan_tried[a["id"]] = t + (PLAN_RETRY if r is None else 0)
                     if r is not None:
                         self.note_ends(a["id"], r)
             finally:
