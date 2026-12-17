@@ -89,6 +89,13 @@ ProtectHostname=true
 ProtectProc=invisible
 PrivateIPC=true
 MemoryMax=512M
+# Never swapped out: the droplet is short of memory, and between visitors the kernel swapped about half the site
+# out (116 MB of 250 MB), so a page opened after a quiet spell waited seconds on the disk to read it back
+# (43 s of IO stall and 40k major faults in its first 8 minutes). It needs about 250 MB, well under MemoryMax.
+MemorySwapMax=0
+# and ahead of the box's other services when the one CPU is busy (it waited 32 s for it in those 8 minutes)
+CPUWeight=400
+IOWeight=400
 
 [Install]
 WantedBy=multi-user.target
