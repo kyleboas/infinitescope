@@ -18,9 +18,17 @@ export default scope(env => ({
   world: (c, kw) => live(c.env).world(kw.server || ""),
   // Infinite Flight's ATIS; with none open, the real airport's D-ATIS (type real-arr, real-dep, real-combined), so the
   // card still picks the runways in use and their procedures, as livescope does
+  // `fast` (a page's first ask): the game's own answer alone, marked partial, when the real weather takes over 150 ms
+  // more; the page then asks for all of it
   async atis(c, ident, kw) {
-    const [d, txt] = await Promise.all([atis(ident, true, UA), live(c.env).atis(kw.server || "", ident.toUpperCase())]);
-    if (txt) return { ...d, atis: [{ type: "if", code: "", text: txt, time: "" }] };
+    const real = atis(ident, true, UA), txt = await live(c.env).atis(kw.server || "", ident.toUpperCase());
+    const mine = txt ? [{ type: "if", code: "", text: txt, time: "" }] : null;
+    const d = kw.fast ? await Promise.race([real, new Promise<null>(ok => setTimeout(() => ok(null), 150))]) : await real;
+    if (!d) {
+      c.ctx.waitUntil(real);            // finished into the cache, for the ask that follows
+      return { atis: mine || [], metar: null, partial: true };
+    }
+    if (mine) return { ...d, atis: mine };
     return { ...d, atis: (d.atis as any[]).map(x => ({ ...x, type: "real-" + (x.type || "combined") })) };
   },
   endpoints: {
