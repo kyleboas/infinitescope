@@ -14,6 +14,9 @@ import { DurableObject } from "cloudflare:workers";
 import { type Ap, type ApFull, Data, gcBrg, gcNm, pyRound } from "../../scope/worker/src";
 
 const PLAN_RETRY = 10 * 60;        // a flight in view with no destination: its plan asked in the background at most this often
+const PLAN_AGAIN = 40 * 60;        // a destination learned that way: asked again from this age, before LIVE_MAX_AGE drops it
+const FOCUS_S = 5 * 60;            // an airport counts as picked this long after a page last asked for its ATIS (every 2 min)
+const TOWARD_NM = 1500, TOWARD_DEG = 50, TOWARD_NEAR = 60;   // likely arrivals: this near and pointing this close to it, or right by it
 const LIVE_MAX_AGE = 50 * 60;      // drop any cached live response this old, whether or not anyone asked again
 const WORLDS: Record<number, string> = { 1: "casual", 2: "training", 3: "expert" };
 const FREQ: Record<number, string> = { 0: "Ground", 1: "Tower", 2: "Unicom", 3: "Clearance", 4: "Approach", 5: "Departure", 6: "Center", 7: "ATIS" };
@@ -241,6 +244,7 @@ export class Live {
   allplansOff = 0;                        // when that last failed: not asked again for 10 min
   planEndsSeen = new Map<string, [number, string | null, string | null]>();   // flight -> (when, origin, destination)
   planTried = new Map<string, number>();  // flight -> when its plan was last asked in the background
+  focus = new Map<string, [string, string, number]>();   // "session|airport" -> (session, airport, when a page last had it picked)
   planSent: number[] = [];
   planBusy = false;
   routes: Cached<any[]>;
@@ -278,6 +282,7 @@ export class Live {
     this.liveries.expire(3600);
     for (const [k, v] of this.planEndsSeen) if (t - v[0] > LIVE_MAX_AGE) this.planEndsSeen.delete(k);
     for (const [k, v] of this.planTried) if (t - v > LIVE_MAX_AGE) this.planTried.delete(k);
+    for (const [k, v] of this.focus) if (t - v[2] > FOCUS_S) this.focus.delete(k);
     for (const [k, v] of this.worldMade) if (t - v[1] > LIVE_MAX_AGE) this.worldMade.delete(k);
     for (const [k, v] of this.areas) if (t - v[3] > LIVE_MAX_AGE) this.areas.delete(k);
   }
@@ -545,6 +550,7 @@ export class Live {
     await this.ready();
     const [s] = await this.session(key);
     if (!s || !/^[A-Z0-9]{3,4}$/.test(icao)) return null;
+    if (this.byId.has(icao)) this.focus.set(`${s.id}|${icao}`, [s.id, icao, now()]);     // the airport this page has picked
     const [v] = await this.atis.get(`${s.id}|${icao}`, `/sessions/${s.id}/airport/${icao}/atis`);
     return typeof v === "string" ? v : null;
   }
@@ -586,16 +592,35 @@ export class Live {
     }
   }
 
-  /** Airborne flights with no destination known (Autopilot+ ones, mostly): their own plans, in the background, those
-   *  in the area asked for first (nearest first), then the server's others (asked longest ago first). Only from what
-   *  the minute's budget has left after the flight lists, world status and ATC, at most a third of it, and each
+  /** how far (nm) a flight is from the nearest airport picked on this server that it looks to be going to, else null */
+  toward(a: Ac, picked: Ap[]): number | null {
+    let best: number | null = null;
+    for (const ap of picked) {
+      const d = gcNm(a.lat, a.lon, ap[5], ap[6]);
+      if (d > TOWARD_NM || (best !== null && d >= best)) continue;
+      if (d <= TOWARD_NEAR || Math.abs(pymod(a.hdg - gcBrg(a.lat, a.lon, ap[5], ap[6]) + 180, 360) - 180) <= TOWARD_DEG) best = d;
+    }
+    return best;
+  }
+
+  /** Airborne flights with no destination known (Autopilot+ ones, mostly): their own plans, in the background. First
+   *  those that look to be arriving at an airport a page has picked (nearest first), so its arrivals are complete within
+   *  minutes; then those in the area asked for (nearest first), then the server's others (asked longest ago first). Only
+   *  from what the minute's budget has left after the flight lists, world status and ATC, at most half of it, and each
    *  flight's plan at most every 10 min; the destination shows from the next flight list on. */
   wantPlans(s: Srv, near: Ac[], acs: Ac[]) {
     if (!this.c.configured || this.planBusy) return;
     const t0 = now();
     if (this.c.base.endsWith("/v3") && t0 >= this.allplansOff && this.allplans.has(s.id)) return;   // every flight's plan is there already
-    const unknown = (xs: Ac[]) => xs.filter(a => !a.ground && !(a.route && a.route[3]) && t0 - (this.planTried.get(a.id) || 0) > PLAN_RETRY);
-    const want = unknown(near).sort((a, b) => (a.dist || 0) - (b.dist || 0));
+    const most = Math.max(2, Math.floor(this.c.rpm / 2));
+    if (this.planSent.filter(x => t0 - x < 60).length >= most) return;
+    const aging = (id: string) => { const e = this.planEndsSeen.get(id); return !!e && t0 - e[0] > PLAN_AGAIN; };
+    const unknown = (xs: Ac[]) => xs.filter(a => !a.ground && (!(a.route && a.route[3]) || aging(a.id)) && t0 - (this.planTried.get(a.id) || 0) > PLAN_RETRY);
+    const picked = [...this.focus.values()].filter(v => v[0] === s.id && t0 - v[2] <= FOCUS_S).map(v => this.byId.get(v[1])!);
+    const arr = picked.length ? unknown(acs).map(a => [this.toward(a, picked), a] as const).filter(x => x[0] !== null) : [];
+    const want = arr.sort((x, y) => x[0]! - y[0]!).map(x => x[1]);
+    const first = new Set(want.map(a => a.id));
+    want.push(...unknown(near).filter(a => !first.has(a.id)).sort((a, b) => (a.dist || 0) - (b.dist || 0)));
     if (want.length < 8) {
       const ids = new Set(want.map(a => a.id));
       want.push(...unknown(acs).filter(a => !ids.has(a.id))
@@ -607,7 +632,7 @@ export class Live {
       for (const a of want.slice(0, 8)) {
         const t = now();
         this.planSent = this.planSent.filter(x => t - x < 60);
-        if (this.planSent.length >= Math.max(2, Math.floor(this.c.rpm / 3))) return;
+        if (this.planSent.length >= most) return;
         let r: any = null;
         try {
           r = await this.c.get(`/sessions/${s.id}/flights/${a.id}/flightplan`, Math.max(8, Math.floor(this.c.rpm / 3)));
