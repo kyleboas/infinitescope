@@ -39,6 +39,9 @@ API = os.environ.get("IF_API_BASE", "https://api.infiniteflight.com")   # overri
 TOKEN_URL = API + "/auth/v2/connect/token"
 UA = {"User-Agent": "infinitescope/1", "Accept": "application/json"}
 PLAN_RETRY = 10 * 60          # a flight in view with no destination: its plan asked in the background at most this often
+PLAN_AGAIN = 40 * 60          # a destination learned that way: asked again from this age, before LIVE_MAX_AGE drops it
+FOCUS_S = 5 * 60              # an airport counts as picked this long after a page last asked for its ATIS (every 2 min)
+TOWARD_NM, TOWARD_DEG, TOWARD_NEAR = 1500, 50, 60   # likely arrivals: this near and pointing this close to it, or right by it
 LIVE_MAX_AGE = 50 * 60         # drop any cached live response this old, whether or not anyone asked again
 WORLDS = {1: "casual", 2: "training", 3: "expert"}
 FREQ = {0: "Ground", 1: "Tower", 2: "Unicom", 3: "Clearance", 4: "Approach", 5: "Departure", 6: "Center", 7: "ATIS"}
@@ -274,6 +277,7 @@ class Live:
         self.plan_ends_seen = {}                              # flight -> (when, origin, destination) from a selected flight's plan
         # flights in view with no destination known (v2: no all-plans endpoint, and the world status leaves out Autopilot+
         # flights): their own plans, fetched in the background from what's left of the minute's budget (see want_plans)
+        self.focus = {}                                       # (session, airport) -> when a page last had it picked
         self.plan_tried = {}                                  # flight -> when its plan was last asked in the background
         self.plan_sent = []                                   # times of those requests in the last minute
         self.plan_busy = threading.Lock()
@@ -301,6 +305,8 @@ class Live:
             # kept well past PLAN_RETRY, so the ones asked longest ago go last (not first again, as if never asked)
             for k in [k for k, v in list(self.plan_tried.items()) if time.time() - v > LIVE_MAX_AGE]:
                 self.plan_tried.pop(k, None)
+            for k in [k for k, v in list(self.focus.items()) if time.time() - v > FOCUS_S]:
+                self.focus.pop(k, None)
             for k in [k for k, v in list(self.world_made.items()) if time.time() - v[1] > LIVE_MAX_AGE]:
                 self.world_made.pop(k, None)
             for k in [k for k, v in list(self.areas.items()) if time.time() - v[2]["t"] > LIVE_MAX_AGE]:
@@ -580,6 +586,8 @@ class Live:
         s, _ = self.session(key)
         if not s or not re.fullmatch(r"[A-Z0-9]{3,4}", icao):
             return None
+        if self.airports and icao in self.airports.by_id:
+            self.focus[(s["id"], icao)] = time.time()    # the airport this page has picked
         v, _, err = self.atis.get((s["id"], icao), f"/sessions/{s['id']}/airport/{icao}/atis")
         return v if isinstance(v, str) else None
 
@@ -619,22 +627,47 @@ class Live:
                     self.plan_ends_seen.clear()
                 self.plan_ends_seen[fid] = (time.time(), o, d)
 
+    @staticmethod
+    def toward(a, picked):
+        """how far (nm) a flight is from the nearest of these airports that it looks to be going to, else None"""
+        best = None
+        for ap in picked:
+            d = gc_nm(a["lat"], a["lon"], ap[5], ap[6])
+            if d > TOWARD_NM or (best is not None and d >= best):
+                continue
+            if d <= TOWARD_NEAR or abs((a["hdg"] - gc_brg(a["lat"], a["lon"], ap[5], ap[6]) + 180) % 360 - 180) <= TOWARD_DEG:
+                best = d
+        return best
+
     def want_plans(self, s, near, acs):
         """Airborne flights with no destination known (Autopilot+ ones, mostly: the world status leaves them out of its
         inbound lists, and v2 has no all-plans endpoint): their own plans, in the background, so they show as arrivals at
-        the airport their plan ends at, however far out. Those in the area a page asked for (`near`) first, nearest first,
+        the airport their plan ends at, however far out. First those that look to be arriving at an airport a page has picked,
+        nearest first, so its arrivals are complete within minutes; then those in the area a page asked for (`near`), nearest first,
         then the rest of the server's (`acs`), the ones asked longest ago first. Only from what the minute's budget has
-        left after `reserve` (the flight lists, world status and ATC come first), at most a third of it, and each flight's
+        left after `reserve` (the flight lists, world status and ATC come first), at most half of it, and each flight's
         plan at most every 10 min; the destination shows from the next flight list on."""
         if not self.c.configured or self.plan_busy.locked():
             return
         now = time.time()
         if self.c.base.endswith("/v3") and now >= self.allplans_off and self.allplans.has(s["id"]):
             return                                   # every flight's plan is there already
+        most = max(2, self.c.rpm // 2)
+        if sum(now - x < 60 for x in self.plan_sent) >= most:
+            return
+
+        def aging(fid):
+            e = self.plan_ends_seen.get(fid)
+            return e is not None and now - e[0] > PLAN_AGAIN
+
         def unknown(xs):
-            return [a for a in xs if not a["ground"] and not (a["route"] and a["route"][3])
+            return [a for a in xs if not a["ground"] and (not (a["route"] and a["route"][3]) or aging(a["id"]))
                     and now - self.plan_tried.get(a["id"], 0) > PLAN_RETRY]
-        want = sorted(unknown(near), key=lambda a: a.get("dist", 0))
+        picked = [self.airports.by_id[i] for (sid, i), t in list(self.focus.items()) if sid == s["id"] and now - t <= FOCUS_S]
+        arr = [(d, a) for d, a in ((self.toward(a, picked), a) for a in unknown(acs)) if d is not None] if picked else []
+        want = [a for _, a in sorted(arr, key=lambda x: x[0])]
+        first = {a["id"] for a in want}
+        want += sorted((a for a in unknown(near) if a["id"] not in first), key=lambda a: a.get("dist", 0))
         if len(want) < 8:
             ids = {a["id"] for a in want}
             want += sorted((a for a in unknown(acs) if a["id"] not in ids), key=lambda a: self.plan_tried.get(a["id"], 0))[:8 - len(want)]
@@ -646,7 +679,7 @@ class Live:
                 for a in want[:8]:
                     t = time.time()
                     self.plan_sent = [x for x in self.plan_sent if t - x < 60]
-                    if len(self.plan_sent) >= max(2, self.c.rpm // 3):
+                    if len(self.plan_sent) >= most:
                         return
                     try:
                         r = self.c.get(f"/sessions/{s['id']}/flights/{a['id']}/flightplan", reserve=max(8, self.c.rpm // 3))

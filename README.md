@@ -24,7 +24,7 @@ no aircraft details, ACARS, boats, timelapses or flight history (Infinite Flight
 - **Flight plans:** each aircraft's origin and destination come from its filed plan, so ARR / DEP use
   that first (a plan ending on an approach's fixes, as Autopilot+ files it, goes to the airport whose runway its last
   leg lines up with). A flight whose destination isn't known (Autopilot+ flights are left out of the world status,
-  and v2 has no all-plans endpoint) has its own plan asked in the background, those in view first, so it shows as an
+  and v2 has no all-plans endpoint) has its own plan asked in the background, first those that look to be heading for the airport you picked (nearest first), then those in view, so it shows as an
   arrival at the airport its plan ends at, however far out: the worldwide dots carry each flight's origin and destination,
   so a zoomed-out ARR / DEP view picks them out too. Selecting an aircraft shows its pilot, livery and full plan (dashed). On Expert and
   Training it also shows the route it has flown (blue), from Infinite Flight.
