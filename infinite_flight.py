@@ -257,6 +257,13 @@ def type_code(name):
     return (name or "").split(" ")[-1][:4].upper()
 
 
+def pointing(f, gs):
+    """the direction to draw a flight in: its track, but stopped (2 kt or less, where the page doesn't move it on either)
+    its heading, as Infinite Flight gives a parked aircraft's track as 0"""
+    trk, head = f.get("track"), f.get("heading")
+    return (head if head is not None and (trk is None or round(gs) <= 2) else trk) or 0
+
+
 class Live:
     """Everything the page asks for, per Infinite Flight server (casual / training / expert)."""
 
@@ -485,7 +492,7 @@ class Live:
             ground = gs < 45 and abs(f.get("verticalSpeed") or 0) < 300
             ac, liv = names.get(f.get("liveryId"), ("", ""))
             out.append({"id": f["flightId"], "cs": (f.get("callsign") or "").strip() or "----", "lat": round(lat, 5), "lon": round(lon, 5),
-                        "alt": int(alt), "gs": round(gs), "hdg": round(f.get("track") if f.get("track") is not None else f.get("heading") or 0, 1),
+                        "alt": int(alt), "gs": round(gs), "hdg": round(pointing(f, gs), 1),
                         "vs": int(f.get("verticalSpeed") or 0), "ts": parse_t(f.get("lastReport")) or t, "ground": ground, "air": not ground,
                         "type": type_code(ac), "acName": ac, "livery": liv, "user": f.get("username") or "",
                         "vo": f.get("virtualOrganization") or "", "away": (f.get("pilotState") or 0) != 0,
