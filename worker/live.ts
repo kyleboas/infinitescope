@@ -452,7 +452,7 @@ export class Live {
       const [ac, liv] = names.get(f.liveryId) || ["", ""];
       out.push({
         id: f.flightId, cs: (f.callsign || "").trim() || "----", lat: pyRound(lat, 5), lon: pyRound(lon, 5),
-        alt: Math.trunc(alt), gs: pyRound(gs), hdg: pyRound(f.track != null ? f.track : f.heading || 0, 1),
+        alt: Math.trunc(alt), gs: pyRound(gs), hdg: pyRound(pointing(f, gs), 1),
         vs: Math.trunc(f.verticalSpeed || 0), ts: parseT(f.lastReport) || t, ground, air: !ground,
         type: typeCode(ac), acName: ac, livery: liv, user: f.username || "",
         vo: f.virtualOrganization || "", away: (f.pilotState || 0) !== 0,
@@ -698,6 +698,11 @@ export class Live {
     return { ok: v.length > 0, err: this.c.configured ? err : "no API key", servers: v };
   }
 }
+
+/** the direction to draw a flight in: its track, but stopped (2 kt or less, where the page doesn't move it on either)
+ *  its heading, as Infinite Flight gives a parked aircraft's track as 0 */
+const pointing = (f: any, gs: number): number =>
+  (f.heading != null && (f.track == null || pyRound(gs) <= 2) ? f.heading : f.track) || 0;
 
 /** The one place Infinite Flight's data lives: the Worker asks it through RPC (one object for everyone, by name) */
 export class IFLive extends DurableObject<IFEnv> {
